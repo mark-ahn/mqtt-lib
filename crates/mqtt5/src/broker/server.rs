@@ -127,6 +127,13 @@ impl AbortOnDrop {
     }
 }
 
+use futures::future::BoxFuture;
+pub type AuthProviderFactory = Arc<
+    dyn Fn(crate::broker::config::AuthConfig) -> BoxFuture<'static, Result<Arc<dyn AuthProvider>>>
+        + Send
+        + Sync,
+>;
+
 #[derive(Clone)]
 struct AcceptLoopState {
     config_rx: watch::Receiver<Arc<BrokerConfig>>,
@@ -143,6 +150,8 @@ struct AcceptLoopState {
 struct ReloadAuth {
     watch_tx: watch::Sender<Arc<dyn AuthProvider>>,
     installed_provider: Option<Arc<dyn AuthProvider>>,
+    // for custom provider
+    provider_factory: Option<AuthProviderFactory>,
     rate_limiter: Option<Arc<AuthRateLimiter>>,
 }
 
@@ -159,7 +168,9 @@ impl ReloadAuth {
         let _ = self
             .watch_tx
             .send(rate_limited(provider, self.rate_limiter.as_ref()));
-        if self.installed_provider.is_some() {
+        if self.provider_factory.is_some() {
+            info!("Try factory to create auth provider with the reloaded rate limit");
+        } else if self.installed_provider.is_some() {
             info!("Installed auth provider kept with the reloaded rate limit");
         } else {
             info!("Auth provider recreated from reloaded config");
@@ -284,6 +295,8 @@ pub struct MqttBroker {
     auth_provider: Arc<dyn AuthProvider>,
     auth_rate_limiter: Option<Arc<AuthRateLimiter>>,
     installed_auth_provider: Option<Arc<dyn AuthProvider>>,
+    // to adjust hot reload with custom auth provider
+    auth_provider_factory: Option<AuthProviderFactory>,
     storage: Option<Arc<DynamicStorage>>,
     stats: Arc<BrokerStats>,
     resource_monitor: Arc<ResourceMonitor>,
@@ -477,7 +490,7 @@ async fn create_password_or_anonymous_provider(
     }
 }
 
-async fn create_auth_provider(
+pub async fn create_auth_provider(
     config: &crate::broker::config::AuthConfig,
 ) -> Result<Arc<dyn AuthProvider>> {
     use crate::broker::config::AuthMethod;
@@ -620,6 +633,7 @@ impl MqttBroker {
             auth_provider,
             auth_rate_limiter,
             installed_auth_provider: None,
+            auth_provider_factory: None,
             storage,
             stats,
             resource_monitor,
@@ -1156,6 +1170,11 @@ impl MqttBroker {
             .send(rate_limited(&provider, self.auth_rate_limiter.as_ref()));
         self.installed_auth_provider = Some(Arc::clone(&provider));
         self.auth_provider = provider;
+        self
+    }
+    #[must_use]
+    pub fn with_auth_provider_factory(mut self, factory: AuthProviderFactory) -> Self {
+        self.auth_provider_factory = Some(factory);
         self
     }
 
@@ -2161,9 +2180,18 @@ impl MqttBroker {
 
                 resource_monitor.update_limits(Self::default_resource_limits(&new_config));
 
-                let reloaded_auth = match &reload_auth.installed_provider {
-                    Some(installed) => Ok(Arc::clone(installed)),
-                    None => create_auth_provider(&new_config.auth_config).await,
+                // let reloaded_auth = match &reload_auth.installed_provider {
+                //     Some(installed) => Ok(Arc::clone(installed)),
+                //     None => create_auth_provider(&new_config.auth_config).await,
+                // };
+                let reloaded_auth = if let Some(factory) = &reload_auth.provider_factory {
+                    // try custom factory first
+                    factory(new_config.auth_config.clone()).await
+                } else {
+                    match &reload_auth.installed_provider {
+                        Some(installed) => Ok(Arc::clone(installed)),
+                        None => create_auth_provider(&new_config.auth_config).await,
+                    }
                 };
 
                 match reloaded_auth {
@@ -2274,6 +2302,7 @@ impl MqttBroker {
             ReloadAuth {
                 watch_tx: self.auth_watch_tx.clone(),
                 installed_provider: self.installed_auth_provider.clone(),
+                provider_factory: self.auth_provider_factory.clone(),
                 rate_limiter: self.auth_rate_limiter.clone(),
             },
             self.reload_rx.take(),
